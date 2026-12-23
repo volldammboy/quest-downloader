@@ -566,11 +566,49 @@ pub fn plan(token: &str, app_id: &str) -> Result<Plan, String> {
     };
     let sid = selected.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let vars = serde_json::json!({ "binaryID": sid }).to_string();
-    let detail = query(token, "4734929166632773", &vars, &step)?
-        .get("data")
-        .and_then(|d| d.get("node"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
+    // Detalle del binario. El documento habitual (4734929166632773) pide demasiado
+    // para apps con cientos de DLC (Beat Saber: 305 assets) y Meta responde
+    // «Please reduce the amount of data». En ese caso se usa el documento ligero
+    // (24072064135771905), que trae APK/OBB y los contadores de assets.
+    let mut solo_assets_de_tienda = false;
+    let detail = match query(token, "4734929166632773", &vars, &step) {
+        Ok(r) => r
+            .get("data")
+            .and_then(|d| d.get("node"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        Err(e) => {
+            let alt = query(token, "24072064135771905", &vars, &step)?;
+            let n = alt
+                .get("data")
+                .and_then(|d| d.get("node"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if n.is_null() {
+                return Err(e);
+            }
+            let cnt = |k: &str| {
+                n.get(k)
+                    .and_then(|c| c.get("count_up_to"))
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0)
+            };
+            let (def, lang, store) = (
+                cnt("defaultAssetFileCount"),
+                cnt("languagePackAssetFileCount"),
+                cnt("storeAssetFileCount"),
+            );
+            // Solo si TODOS los assets son de tienda (DLC) se puede seguir sin
+            // ellos: la base es APK + OBB. Si hubiera assets obligatorios, se
+            // aborta con el error original para no descargar un juego incompleto.
+            if def == 0 && lang == 0 && store > 0 {
+                solo_assets_de_tienda = true;
+                n
+            } else {
+                return Err(e);
+            }
+        }
+    };
     let mut binary = selected.as_object().cloned().unwrap_or_default();
     if let Some(do_) = detail.as_object() {
         for (k, v) in do_ {
@@ -612,6 +650,9 @@ pub fn plan(token: &str, app_id: &str) -> Result<Plan, String> {
         return Err(m(&crate::cur_lang(), "Meta devolvió una lista incompleta; no se descarga nada.", "Meta returned an incomplete list; nothing will be downloaded.").into());
     }
     let mut optional = vec![];
+    // En el camino ligero todos los assets son DLC de tienda: no forman parte de
+    // la descarga base (solo APK + OBB).
+    let assets: Vec<serde_json::Value> = if solo_assets_de_tienda { vec![] } else { assets };
     for a in assets {
         let fname = str_of(a.get("file_name"));
         // Solo es opcional lo marcado no-requerido (idiomas, DLC de verdad).
